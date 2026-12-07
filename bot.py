@@ -57,6 +57,17 @@ def main_kb(user_id: int | None) -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
 
+def topic_keyboard(setup: bool = False) -> InlineKeyboardMarkup:
+    actions = [[(B_TODAY, "today"), (B_TOMORROW, "tomorrow")],
+               [(B_WEEK, "week"), (B_DZ, "dz")],
+               [(notes.BTN, "notes"), (B_SETTINGS, "settings")]]
+    if setup:
+        actions.append([("Создать тему «Учебный бот»", "create")])
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=label, callback_data=f"menu:{key}") for label, key in row]
+        for row in actions])
+
+
 def chat_title(message: Message) -> str:
     chat = message.chat
     return chat.title or chat.full_name or ""
@@ -86,6 +97,22 @@ topic_creation_lock = asyncio.Lock()
 async def create_topic(message: Message, bot: Bot) -> None:
     if not message.from_user or not access.is_owner(message.from_user.id):
         return
+    await create_group_topic(message, bot)
+
+
+@topic_setup.callback_query(F.data == "menu:create")
+async def create_topic_button(call: CallbackQuery, bot: Bot) -> None:
+    if not access.is_owner(call.from_user.id):
+        await call.answer("Создать тему может владелец бота.", show_alert=True)
+        return
+    if str(call.message.chat.id) in storage.state.get("bot_topics", {}):
+        await call.answer("Тема уже подключена.")
+        return
+    await call.answer()
+    await create_group_topic(call.message, bot)
+
+
+async def create_group_topic(message: Message, bot: Bot) -> None:
     if not message.chat.is_forum:
         await message.answer("Сначала включите темы в настройках группы.")
         return
@@ -104,7 +131,7 @@ async def create_topic(message: Message, bot: Bot) -> None:
         storage.subscriber(chat_id, chat_title(message))
         storage.save()
         await bot.send_message(chat_id, "Тема подключена. Расписание — /today, задания — /dz, конспекты — /konspekty.",
-                               message_thread_id=topic.message_thread_id)
+                               message_thread_id=topic.message_thread_id, reply_markup=topic_keyboard())
 
 
 @topic_setup.message(Command("bindtopic"))
@@ -118,7 +145,7 @@ async def bind_topic(message: Message) -> None:
     storage.subscriber(message.chat.id, chat_title(message))
     storage.save()
     await message.answer("Тема подключена. Сюда будут приходить уведомления группы. "
-                         "Расписание — /today, задания — /dz, конспекты — /konspekty.")
+                         "Выберите, что открыть.", reply_markup=topic_keyboard())
 
 
 @router.message(CommandStart())
@@ -138,7 +165,32 @@ async def start(message: Message, command: CommandObject, bot: Bot) -> None:
     if message.chat.type == ChatType.PRIVATE:
         await message.answer(text, reply_markup=main_kb(message.from_user.id))
     else:
-        await message.answer(text + "\n\nКоманды: /today /tomorrow /week /dz /konspekty /settings")
+        await group_menu(message)
+
+
+@router.message(Command("menu"))
+async def group_menu(message: Message) -> None:
+    setup = (message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
+             and str(message.chat.id) not in storage.state.get("bot_topics", {}))
+    await message.answer("Учебный бот. Что открыть?", reply_markup=topic_keyboard(setup))
+
+
+@router.message(F.new_chat_members)
+async def welcome_group(message: Message, bot: Bot) -> None:
+    if any(user.id == bot.id for user in message.new_chat_members):
+        await group_menu(message)
+
+
+@router.callback_query(F.data.startswith("menu:"))
+async def menu_action(call: CallbackQuery) -> None:
+    await call.answer()
+    action = call.data.split(":", 1)[1]
+    handlers = {"today": today, "tomorrow": tomorrow, "week": week,
+                "notes": notes.show_subjects, "settings": settings}
+    if action == "dz":
+        await show_deadlines(call.message, call.from_user.id)
+    elif action in handlers:
+        await handlers[action](call.message)
 
 
 async def accept_invite(message: Message, code: str, bot: Bot) -> None:
@@ -194,10 +246,14 @@ def dz_admin_kb() -> InlineKeyboardMarkup | None:
 @router.message(Command("dz"))
 @router.message(F.text == B_DZ)
 async def dz(message: Message) -> None:
+    await show_deadlines(message, message.from_user.id)
+
+
+async def show_deadlines(message: Message, user_id: int) -> None:
     text = texts.deadlines_text() or "Ближайших сдач нет 🎉"
-    if edu.enabled() and storage.state["edu"]["error"] and is_admin(message.from_user.id):
+    if edu.enabled() and storage.state["edu"]["error"] and is_admin(user_id):
         text += f"\n\n⚠️ edu.susu.ru: {escape(storage.state['edu']['error'])}"
-    markup = dz_admin_kb() if is_admin(message.from_user.id) and message.chat.type == ChatType.PRIVATE else None
+    markup = dz_admin_kb() if is_admin(user_id) and message.chat.type == ChatType.PRIVATE else None
     await message.answer(text, reply_markup=markup, disable_web_page_preview=True)
 
 
@@ -549,6 +605,7 @@ async def main() -> None:
     conversations.include_router(access.router)
     conversations.include_router(router)
     await bot.set_my_commands([
+        BotCommand(command="menu", description="Открыть меню с кнопками"),
         BotCommand(command="today", description="Пары сегодня"),
         BotCommand(command="tomorrow", description="Пары завтра"),
         BotCommand(command="week", description="Пары на неделю"),
