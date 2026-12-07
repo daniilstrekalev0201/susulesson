@@ -57,6 +57,28 @@ def main_kb(user_id: int | None) -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, is_persistent=True)
 
 
+async def group_keyboard(bot: Bot, chat_id: int) -> ReplyKeyboardMarkup:
+    me = await bot.me()
+    if me.can_read_all_group_messages:
+        return main_kb(None)
+    try:
+        member = await bot.get_chat_member(chat_id, me.id)
+        if member.status in ("administrator", "creator"):
+            return main_kb(None)
+    except TelegramAPIError:
+        pass
+    rows = [("today", "tomorrow"), ("week", "dz"), ("konspekty", "settings")]
+    return ReplyKeyboardMarkup(keyboard=[
+        [KeyboardButton(text=f"/{cmd}@{me.username}") for cmd in row] for row in rows
+    ], resize_keyboard=True, is_persistent=True)
+
+
+async def keyboard_for(message: Message) -> ReplyKeyboardMarkup:
+    if message.chat.type == ChatType.PRIVATE:
+        return main_kb(message.from_user.id)
+    return await group_keyboard(message.bot, message.chat.id)
+
+
 def topic_keyboard(setup: bool = False) -> InlineKeyboardMarkup:
     actions = [[(B_TODAY, "today"), (B_TOMORROW, "tomorrow")],
                [(B_WEEK, "week"), (B_DZ, "dz")],
@@ -142,14 +164,14 @@ async def send_topic_keyboard(bot: Bot, chat_id: int, thread_id: int) -> None:
     if type(thread_id) is not int or thread_id <= 1:
         return
     await bot.send_message(chat_id, "Кнопки учебного бота доступны у поля сообщения.",
-                           message_thread_id=thread_id, reply_markup=main_kb(None))
-    storage.state.setdefault("keyboard_topics", {})[str(chat_id)] = thread_id
+                           message_thread_id=thread_id, reply_markup=await group_keyboard(bot, chat_id))
+    storage.state.setdefault("keyboard_topics", {})[str(chat_id)] = {"thread": thread_id, "version": 2}
     storage.save()
 
 
 async def install_existing_keyboards(bot: Bot) -> None:
     for chat, thread in list(storage.state.get("bot_topics", {}).items()):
-        if chat not in storage.state["subscribers"] or storage.state.get("keyboard_topics", {}).get(chat) == thread:
+        if chat not in storage.state["subscribers"] or storage.state.get("keyboard_topics", {}).get(chat) == {"thread": thread, "version": 2}:
             continue
         try:
             await send_topic_keyboard(bot, int(chat), thread)
@@ -184,7 +206,7 @@ async def start(message: Message, command: CommandObject, bot: Bot) -> None:
             "Конспекты лекций в PDF — «📖 Конспекты» или /konspekty.\n"
             "Настроить уведомления — «⚙️ Уведомления» или /settings, отписаться — /stop.")
     if message.chat.type == ChatType.PRIVATE:
-        await message.answer(text, reply_markup=main_kb(message.from_user.id))
+        await message.answer(text, reply_markup=await keyboard_for(message))
     else:
         await group_menu(message)
 
@@ -193,8 +215,7 @@ async def start(message: Message, command: CommandObject, bot: Bot) -> None:
 async def group_menu(message: Message) -> None:
     setup = (message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
              and str(message.chat.id) not in storage.state.get("bot_topics", {}))
-    await message.answer("Учебный бот. Что открыть?", reply_markup=topic_keyboard(True) if setup else main_kb(
-        message.from_user.id if message.chat.type == ChatType.PRIVATE else None))
+    await message.answer("Учебный бот. Что открыть?", reply_markup=topic_keyboard(True) if setup else await keyboard_for(message))
 
 
 @router.message(F.new_chat_members)
@@ -407,7 +428,7 @@ def subjects_kb() -> InlineKeyboardMarkup:
 @router.message(F.text == B_ADD)
 async def add_hw(message: Message, state: FSMContext) -> None:
     if not is_admin(message.from_user.id):
-        await message.answer("Добавлять ДЗ могут только админы.", reply_markup=main_kb(message.from_user.id))
+        await message.answer("Добавлять ДЗ могут только админы.", reply_markup=await keyboard_for(message))
         return
     await state.set_state(AddHW.subject)
     await message.answer("По какому предмету ДЗ? Выберите или напишите название.",
@@ -490,7 +511,7 @@ async def hw_due(message: Message, state: FSMContext) -> None:
     st["homework"].append(item)
     storage.save()
     await message.answer("Добавлено:\n" + texts.deadline_line(item),
-                         reply_markup=main_kb(message.from_user.id))
+                         reply_markup=await keyboard_for(message))
     await announce_new(message.bot, [item], skip_chat=message.chat.id)
 
 
