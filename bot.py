@@ -86,8 +86,12 @@ topic_setup = Router()
 
 
 def in_bot_topic(message: Message) -> bool:
+    if message.chat.type == ChatType.PRIVATE:
+        return True
     thread_id = storage.state.get("bot_topics", {}).get(str(message.chat.id))
-    return thread_id is None or thread_id == getattr(message, "message_thread_id", None)
+    return (type(thread_id) is int and thread_id > 1
+            and getattr(message, "is_topic_message", False)
+            and thread_id == getattr(message, "message_thread_id", None))
 
 
 topic_creation_lock = asyncio.Lock()
@@ -117,19 +121,16 @@ async def create_topic_button(call: CallbackQuery, bot: Bot) -> None:
 
 async def create_group_topic(message: Message, bot: Bot) -> None:
     if not message.chat.is_forum:
-        await message.answer("Сначала включите темы в настройках группы.")
         return
     chat_id = message.chat.id
     async with topic_creation_lock:
         topics = storage.state.setdefault("bot_topics", {})
         if str(chat_id) in topics:
-            await message.answer("Тема уже подключена. Чтобы выбрать другую, отправьте /bindtopic в нужной теме.")
             return
         try:
             topic = await bot.create_forum_topic(chat_id, "Учебный бот")
-        except (TelegramBadRequest, TelegramForbiddenError):
-            await message.answer("Не удалось создать тему. Проверьте право бота «Управление темами» "
-                                 "или создайте тему вручную и отправьте в ней /bindtopic.")
+        except (TelegramBadRequest, TelegramForbiddenError) as exc:
+            log.warning("Не удалось создать тему в %s: %s", chat_id, exc)
             return
         topics[str(chat_id)] = topic.message_thread_id
         storage.subscriber(chat_id, chat_title(message))
@@ -138,6 +139,8 @@ async def create_group_topic(message: Message, bot: Bot) -> None:
 
 
 async def send_topic_keyboard(bot: Bot, chat_id: int, thread_id: int) -> None:
+    if type(thread_id) is not int or thread_id <= 1:
+        return
     await bot.send_message(chat_id, "Кнопки учебного бота доступны у поля сообщения.",
                            message_thread_id=thread_id, reply_markup=main_kb(None))
     storage.state.setdefault("keyboard_topics", {})[str(chat_id)] = thread_id
@@ -158,8 +161,7 @@ async def install_existing_keyboards(bot: Bot) -> None:
 async def bind_topic(message: Message) -> None:
     if not message.from_user or not access.is_owner(message.from_user.id):
         return
-    if not (message.chat.is_forum and message.is_topic_message and message.message_thread_id):
-        await message.answer("Откройте отдельную тему группы и отправьте /bindtopic прямо в ней.")
+    if not (message.chat.is_forum and message.is_topic_message and (message.message_thread_id or 0) > 1):
         return
     storage.state.setdefault("bot_topics", {})[str(message.chat.id)] = message.message_thread_id
     storage.subscriber(message.chat.id, chat_title(message))
