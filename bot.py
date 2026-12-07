@@ -497,6 +497,8 @@ async def hw_due(message: Message, state: FSMContext) -> None:
 async def send(bot: Bot, chat_id: str, text: str) -> None:
     try:
         thread_id = storage.state.get("bot_topics", {}).get(str(chat_id))
+        if int(chat_id) < 0 and (type(thread_id) is not int or thread_id <= 1):
+            return
         await bot.send_message(int(chat_id), text, message_thread_id=thread_id, disable_web_page_preview=True)
     except TelegramForbiddenError:
         storage.state["subscribers"].pop(chat_id, None)  # бота заблокировали или выгнали
