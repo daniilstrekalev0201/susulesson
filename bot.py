@@ -11,7 +11,7 @@ import aiohttp
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatType, ParseMode
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -54,7 +54,7 @@ def main_kb(user_id: int | None) -> ReplyKeyboardMarkup:
         rows[-1].append(KeyboardButton(text=B_ADD))
     if access.is_owner(user_id):
         rows.append([KeyboardButton(text=access.BTN)])
-    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, is_persistent=True)
 
 
 def topic_keyboard(setup: bool = False) -> InlineKeyboardMarkup:
@@ -97,6 +97,9 @@ topic_creation_lock = asyncio.Lock()
 async def create_topic(message: Message, bot: Bot) -> None:
     if not message.from_user or not access.is_owner(message.from_user.id):
         return
+    if message.is_topic_message and message.message_thread_id:
+        await bind_topic(message)
+        return
     await create_group_topic(message, bot)
 
 
@@ -120,6 +123,7 @@ async def create_group_topic(message: Message, bot: Bot) -> None:
     async with topic_creation_lock:
         topics = storage.state.setdefault("bot_topics", {})
         if str(chat_id) in topics:
+            await message.answer("Тема уже подключена. Чтобы выбрать другую, отправьте /bindtopic в нужной теме.")
             return
         try:
             topic = await bot.create_forum_topic(chat_id, "Учебный бот")
@@ -130,8 +134,24 @@ async def create_group_topic(message: Message, bot: Bot) -> None:
         topics[str(chat_id)] = topic.message_thread_id
         storage.subscriber(chat_id, chat_title(message))
         storage.save()
-        await bot.send_message(chat_id, "Тема подключена. Расписание — /today, задания — /dz, конспекты — /konspekty.",
-                               message_thread_id=topic.message_thread_id, reply_markup=topic_keyboard())
+        await send_topic_keyboard(bot, chat_id, topic.message_thread_id)
+
+
+async def send_topic_keyboard(bot: Bot, chat_id: int, thread_id: int) -> None:
+    await bot.send_message(chat_id, "Кнопки учебного бота доступны у поля сообщения.",
+                           message_thread_id=thread_id, reply_markup=main_kb(None))
+    storage.state.setdefault("keyboard_topics", {})[str(chat_id)] = thread_id
+    storage.save()
+
+
+async def install_existing_keyboards(bot: Bot) -> None:
+    for chat, thread in list(storage.state.get("bot_topics", {}).items()):
+        if chat not in storage.state["subscribers"] or storage.state.get("keyboard_topics", {}).get(chat) == thread:
+            continue
+        try:
+            await send_topic_keyboard(bot, int(chat), thread)
+        except TelegramAPIError as exc:
+            log.warning("Не удалось показать клавиатуру в %s: %s", chat, exc)
 
 
 @topic_setup.message(Command("bindtopic"))
@@ -144,8 +164,7 @@ async def bind_topic(message: Message) -> None:
     storage.state.setdefault("bot_topics", {})[str(message.chat.id)] = message.message_thread_id
     storage.subscriber(message.chat.id, chat_title(message))
     storage.save()
-    await message.answer("Тема подключена. Сюда будут приходить уведомления группы. "
-                         "Выберите, что открыть.", reply_markup=topic_keyboard())
+    await send_topic_keyboard(message.bot, message.chat.id, message.message_thread_id)
 
 
 @router.message(CommandStart())
@@ -172,7 +191,8 @@ async def start(message: Message, command: CommandObject, bot: Bot) -> None:
 async def group_menu(message: Message) -> None:
     setup = (message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
              and str(message.chat.id) not in storage.state.get("bot_topics", {}))
-    await message.answer("Учебный бот. Что открыть?", reply_markup=topic_keyboard(setup))
+    await message.answer("Учебный бот. Что открыть?", reply_markup=topic_keyboard(True) if setup else main_kb(
+        message.from_user.id if message.chat.type == ChatType.PRIVATE else None))
 
 
 @router.message(F.new_chat_members)
@@ -616,6 +636,7 @@ async def main() -> None:
     ])
     task = asyncio.create_task(background(bot, http))
     try:
+        await install_existing_keyboards(bot)
         await dp.start_polling(bot)
     finally:
         task.cancel()
