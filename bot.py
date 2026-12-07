@@ -71,6 +71,56 @@ async def answer_schedule(message: Message, text: str) -> None:
 
 # ---------- студентам ----------
 
+topic_setup = Router()
+
+
+def in_bot_topic(message: Message) -> bool:
+    thread_id = storage.state.get("bot_topics", {}).get(str(message.chat.id))
+    return thread_id is None or thread_id == getattr(message, "message_thread_id", None)
+
+
+topic_creation_lock = asyncio.Lock()
+
+
+@topic_setup.message(Command("createtopic"))
+async def create_topic(message: Message, bot: Bot) -> None:
+    if not message.from_user or not access.is_owner(message.from_user.id):
+        return
+    if not message.chat.is_forum:
+        await message.answer("Сначала включите темы в настройках группы.")
+        return
+    chat_id = message.chat.id
+    async with topic_creation_lock:
+        topics = storage.state.setdefault("bot_topics", {})
+        if str(chat_id) in topics:
+            return
+        try:
+            topic = await bot.create_forum_topic(chat_id, "Учебный бот")
+        except (TelegramBadRequest, TelegramForbiddenError):
+            await message.answer("Не удалось создать тему. Проверьте право бота «Управление темами» "
+                                 "или создайте тему вручную и отправьте в ней /bindtopic.")
+            return
+        topics[str(chat_id)] = topic.message_thread_id
+        storage.subscriber(chat_id, chat_title(message))
+        storage.save()
+        await bot.send_message(chat_id, "Тема подключена. Расписание — /today, задания — /dz, конспекты — /konspekty.",
+                               message_thread_id=topic.message_thread_id)
+
+
+@topic_setup.message(Command("bindtopic"))
+async def bind_topic(message: Message) -> None:
+    if not message.from_user or not access.is_owner(message.from_user.id):
+        return
+    if not (message.chat.is_forum and message.is_topic_message and message.message_thread_id):
+        await message.answer("Откройте отдельную тему группы и отправьте /bindtopic прямо в ней.")
+        return
+    storage.state.setdefault("bot_topics", {})[str(message.chat.id)] = message.message_thread_id
+    storage.subscriber(message.chat.id, chat_title(message))
+    storage.save()
+    await message.answer("Тема подключена. Сюда будут приходить уведомления группы. "
+                         "Расписание — /today, задания — /dz, конспекты — /konspekty.")
+
+
 @router.message(CommandStart())
 async def start(message: Message, command: CommandObject, bot: Bot) -> None:
     storage.subscriber(message.chat.id, chat_title(message))
@@ -370,7 +420,8 @@ async def hw_due(message: Message, state: FSMContext) -> None:
 
 async def send(bot: Bot, chat_id: str, text: str) -> None:
     try:
-        await bot.send_message(int(chat_id), text, disable_web_page_preview=True)
+        thread_id = storage.state.get("bot_topics", {}).get(str(chat_id))
+        await bot.send_message(int(chat_id), text, message_thread_id=thread_id, disable_web_page_preview=True)
     except TelegramForbiddenError:
         storage.state["subscribers"].pop(chat_id, None)  # бота заблокировали или выгнали
     except TelegramBadRequest as e:
@@ -489,9 +540,14 @@ async def main() -> None:
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     http = aiohttp.ClientSession()
     dp = Dispatcher(http=http)
-    dp.include_router(notes.router)  # раньше основного: кнопки не должны попасть в ввод ДЗ
-    dp.include_router(access.router)
-    dp.include_router(router)
+    dp.include_router(topic_setup)
+    conversations = Router()
+    conversations.message.filter(in_bot_topic)
+    conversations.callback_query.filter(lambda call: bool(call.message and in_bot_topic(call.message)))
+    dp.include_router(conversations)
+    conversations.include_router(notes.router)  # раньше основного: кнопки не должны попасть в ввод ДЗ
+    conversations.include_router(access.router)
+    conversations.include_router(router)
     await bot.set_my_commands([
         BotCommand(command="today", description="Пары сегодня"),
         BotCommand(command="tomorrow", description="Пары завтра"),

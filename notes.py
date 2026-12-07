@@ -9,7 +9,7 @@ import logging
 import os
 from html import escape
 
-from aiogram import Bot, F, Router
+from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton,
@@ -82,7 +82,7 @@ async def show_lectures(call: CallbackQuery) -> None:
 
 
 @router.callback_query(F.data.startswith("kl:"))
-async def send_lecture(call: CallbackQuery, bot: Bot) -> None:
+async def send_lecture(call: CallbackQuery) -> None:
     _, slug, num = call.data.split(":")
     subject = SUBJECTS.get(slug)
     lec = next((x for x in subject["lectures"] if str(x["lecture"]) == num), None) if subject else None
@@ -97,7 +97,7 @@ async def send_lecture(call: CallbackQuery, bot: Bot) -> None:
     caption = (f"📖 {escape(subject['subject'])}{_teacher(slug)}\n"
                f"Лекция {lec['lecture']}. {escape(lec['title'])}")
     document = cache.get(key) or FSInputFile(path, filename=f"{subject['subject'][:40]} – лекция {num}.pdf")
-    msg = await bot.send_document(call.message.chat.id, document, caption=caption[:1024])
+    msg = await call.message.answer_document(document, caption=caption[:1024])
     if key not in cache and msg.document:
         cache[key] = msg.document.file_id
         storage.save()
